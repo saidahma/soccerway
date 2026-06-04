@@ -1,4 +1,4 @@
-node_modeles/
+node_modules/
 soccerway.db
 .cache/
-.vscode/
+.vscode
