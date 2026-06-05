@@ -12,7 +12,6 @@ const sequelize = new Sequelize({
     logging: false
 });
 
-// Modellarni aniqlash
 const Team = sequelize.define('Team', {
     name: { type: DataTypes.STRING, unique: true, allowNull: false }
 }, { timestamps: false });
@@ -23,54 +22,44 @@ const Match = sequelize.define('Match', {
     awayScore: { type: DataTypes.INTEGER, allowNull: false }
 }, { timestamps: false });
 
-// Many-to-One munosabatlari (Topshiriqdagi DB relationships talabi)
 Team.hasMany(Match, { foreignKey: 'homeTeamId' });
 Team.hasMany(Match, { foreignKey: 'awayTeamId' });
 Match.belongsTo(Team, { as: 'HomeTeam', foreignKey: 'homeTeamId' });
 Match.belongsTo(Team, { as: 'AwayTeam', foreignKey: 'awayTeamId' });
 
-// ============ 2. DATA FETCH (2011-2012 MAVSUMIGA MOSLANDI) ============
+// ============ 2. DATA FETCH (2011-2012 MAVSUMI) ============
 async function fetchAndSaveSoccerwayData() {
     const matchCountCheck = await Match.count();
     if (matchCountCheck > 0) {
-        console.log(`ℹ️ Oʻyinlar allaqachon bazada mavjud (${matchCountCheck} ta). Qayta yuklash oʻtkazib yuborildi.`);
+        console.log("ℹ️ O'yinlar allaqachon bazada mavjud.");
         return;
     }
 
-    // DIQQAT: Topshiriq talabidagi 2011-12 yilgi Angliya Premyer-ligasi ma'lumotlar manbasi
-    console.log('⏳ Openfootball-dan 2011-2012 mavsumi maʼlumotlari yuklanmoqda...');
+    console.log("⏳ Openfootball-dan 2011-2012 mavsumi ma'lumotlari yuklanmoqda...");
     const url = 'https://raw.githubusercontent.com/openfootball/football.json/master/2011-12/en.1.json';
     
     try {
         const { data } = await axios.get(url);
-        
         if (!data.matches || !Array.isArray(data.matches)) {
-            throw new Error("JSON fayl strukturasi o'zgargan (matches topilmadi).");
+            throw new Error("JSON fayl strukturasi o'zgargan.");
         }
 
-        // 1. Barcha unikal jamoalarni yig'amiz
         const uniqueTeamNames = new Set();
         for (const match of data.matches) {
             if (match.team1) uniqueTeamNames.add(match.team1);
             if (match.team2) uniqueTeamNames.add(match.team2);
         }
 
-        // 2. Jamoalarni ommaviy (Bulk) tarzda bazaga yozamiz
         const teamsData = Array.from(uniqueTeamNames).map(name => ({ name }));
         await Team.bulkCreate(teamsData, { ignoreDuplicates: true });
 
-        // 3. Jamoa ID-larini xotiraga (Cache) olamiz
         const dbTeams = await Team.findAll();
         const teamCache = {};
-        dbTeams.forEach(team => {
-            teamCache[team.name] = team.id;
-        });
+        dbTeams.forEach(team => { teamCache[team.name] = team.id; });
 
-        // 4. Barcha o'yinlarni ommaviy yozish uchun tayyorlaymiz
         const matchesToInsert = [];
         for (const match of data.matches) {
             if (!match.score || match.score.ft === undefined) continue;
-
             matchesToInsert.push({
                 matchDate: match.date,
                 homeTeamId: teamCache[match.team1],
@@ -80,17 +69,15 @@ async function fetchAndSaveSoccerwayData() {
             });
         }
 
-        // 5. Bazaga ommaviy yuklash
         await Match.bulkCreate(matchesToInsert);
-        console.log(`✅ Jami ${matchesToInsert.length} ta oʻyin (2011-12) muvaffaqiyatli bazaga yuklandi!`);
+        console.log(`✅ Jami ${matchesToInsert.length} ta o'yin muvaffaqiyatli bazaga yuklandi!`);
         
     } catch (err) {
-        console.log('⚠️ Maʼlumot yuklashda xatolik: Hujjat talabi boʻyicha soxta (Mock) maʼlumotlar yuklanmoqda...');
+        console.log("⚠️ Ma'lumot yuklashda xatolik yuz berdi. Mock ma'lumotlar yuklanmoqda...");
         await insertMockData();
     }
 }
 
-// Zaxira uchun soxta ma'lumotlar (agar internet uzilsa)
 async function insertMockData() {
     const teams = ['Manchester United', 'Manchester City', 'Arsenal', 'Chelsea'];
     const teamCache = {};
@@ -104,77 +91,60 @@ async function insertMockData() {
     ]);
 }
 
-// ============ 3. STANDINGS CALCULATOR CORE LOGIC ============
-function calculateStandings(matches) {
-    const standings = {};
-
-    matches.forEach(match => {
-        const home = match.HomeTeam.name;
-        const away = match.AwayTeam.name;
-
-        if (!standings[home]) standings[home] = { team: home, played: 0, wins: 0, draws: 0, losses: 0, points: 0 };
-        if (!standings[away]) standings[away] = { team: away, played: 0, wins: 0, draws: 0, losses: 0, points: 0 };
-
-        standings[home].played++;
-        standings[away].played++;
-
-        if (match.homeScore > match.awayScore) {
-            standings[home].wins++; standings[home].points += 3;
-            standings[away].losses++;
-        } else if (match.homeScore < match.awayScore) {
-            standings[away].wins++; standings[away].points += 3;
-            standings[home].losses++;
-        } else {
-            standings[home].draws++; standings[home].points += 1;
-            standings[away].draws++; standings[away].points += 1;
-        }
-    });
-
-    return Object.values(standings)
-        .sort((a, b) => b.points - a.points)
-        .map((item, index) => ({ place: index + 1, ...item }));
-}
-
-// ============ 4. REST API ENDPOINT (/api/standings) ============
+// ============ 3. REST API ENDPOINT WITH PURE SQL LOGIC ============
 app.get('/api/standings', async (req, res) => {
     const { from, to } = req.query;
     const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
 
-    // Hujjat talabi bo'yicha sanalarni qat'iy tekshirish (Validation)
-    if (from && !dateRegex.test(from)) {
-        return res.status(400).json({ error: "Format xato. 'from' Y-m-d formatida bo'lishi kerak." });
-    }
-    if (to && !dateRegex.test(to)) {
-        return res.status(400).json({ error: "Format xato. 'to' Y-m-d formatida bo'lishi kerak." });
+    if (from && !dateRegex.test(from)) return res.status(400).json({ error: "Sana formati xato (Y-m-d)." });
+    if (to && !dateRegex.test(to)) return res.status(400).json({ error: "Sana formati xato (Y-m-d)." });
+
+    let dateFilter = '';
+    if (from && to) {
+        dateFilter = `WHERE m.matchDate BETWEEN '${from}' AND '${to}'`;
+    } else if (from) {
+        dateFilter = `WHERE m.matchDate >= '${from}'`;
+    } else if (to) {
+        dateFilter = `WHERE m.matchDate <= '${to}'`;
     }
 
-    let whereClause = {};
-    if (from || to) {
-        whereClause.matchDate = {};
-        if (from) whereClause.matchDate[Op.gte] = from;
-        if (to) whereClause.matchDate[Op.lte] = to;
-    }
+    const sqlQuery = `
+        SELECT 
+            t.name AS team,
+            COUNT(*) AS played,
+            SUM(CASE WHEN stats.isHome = 1 AND stats.myScore > stats.oppScore THEN 1 WHEN stats.isHome = 0 AND stats.myScore > stats.oppScore THEN 1 ELSE 0 END) AS wins,
+            SUM(CASE WHEN stats.myScore = stats.oppScore THEN 1 ELSE 0 END) AS draws,
+            SUM(CASE WHEN stats.isHome = 1 AND stats.myScore < stats.oppScore THEN 1 WHEN stats.isHome = 0 AND stats.myScore < stats.oppScore THEN 1 ELSE 0 END) AS losses,
+            SUM(CASE 
+                WHEN stats.myScore > stats.oppScore THEN 3
+                WHEN stats.myScore = stats.oppScore THEN 1
+                ELSE 0 
+            END) AS points
+        FROM (
+            SELECT homeTeamId AS teamId, homeScore AS myScore, awayScore AS oppScore, 1 AS isHome FROM Matches m ${dateFilter}
+            UNION ALL
+            SELECT awayTeamId AS teamId, awayScore AS myScore, homeScore AS oppScore, 0 AS isHome FROM Matches m ${dateFilter}
+        ) AS stats
+        JOIN Teams t ON t.id = stats.teamId
+        GROUP BY stats.teamId
+        ORDER BY points DESC, wins DESC;
+    `;
 
     try {
-        const matches = await Match.findAll({
-            where: whereClause,
-            include: [
-                { model: Team, as: 'HomeTeam' },
-                { model: Team, as: 'AwayTeam' }
-            ]
-        });
-
-        const standings = calculateStandings(matches);
+        const results = await sequelize.query(sqlQuery, { type: Sequelize.QueryTypes.SELECT });
+        const standings = results.map((row, index) => ({
+            place: index + 1,
+            ...row
+        }));
         res.json(standings);
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
 });
 
-// ============ 5. WEB HOMEPAGE ENDPOINT (/) ============
+// ============ 4. WEB HOMEPAGE ENDPOINT (/) ============
 app.get('/', async (req, res) => {
     try {
-        // Hujjat talabi bo'yicha: Natijalar sana bo'yicha tartiblangan (Sorted by date)
         const matches = await Match.findAll({
             include: [
                 { model: Team, as: 'HomeTeam' },
@@ -201,7 +171,6 @@ app.get('/', async (req, res) => {
         <body>
             <h1>⚽ Match Results (2011-2012 Season)</h1>
             <input type="text" id="filterInput" class="search-box" onkeyup="filterTable()" placeholder="Filter by Home or Away Team...">
-            
             <table id="matchTable">
                 <thead>
                     <tr>
@@ -226,12 +195,10 @@ app.get('/', async (req, res) => {
         html += `
                 </tbody>
             </table>
-
             <script>
             function filterTable() {
                 let input = document.getElementById('filterInput').value.toLowerCase();
                 let rows = document.querySelectorAll('.match-row');
-                
                 rows.forEach(row => {
                     let home = row.getAttribute('data-home').toLowerCase();
                     let away = row.getAttribute('data-away').toLowerCase();
@@ -252,11 +219,11 @@ app.get('/', async (req, res) => {
     }
 });
 
-// ============ 6. SERVER START ============
+// ============ 5. SERVER START ============
 async function initApp() {
     try {
         await sequelize.sync({ alter: true }); 
-        console.log('💾 Maʼlumotlar bazasi struktura sinxronizatsiyasi tayyor.');
+        console.log("💾 Ma'lumotlar bazasi struktura sinxronizatsiyasi tayyor.");
         
         await fetchAndSaveSoccerwayData();
         
@@ -266,7 +233,7 @@ async function initApp() {
             console.log("📊 API manzili: http://localhost:" + PORT + "/api/standings");
         });
     } catch (error) {
-        console.error('❌ Tizimni yuklashda xatolik yuz berdi:', error.message);
+        console.error("❌ Tizimni yuklashda xatolik yuz berdi:", error.message);
     }
 }
 
